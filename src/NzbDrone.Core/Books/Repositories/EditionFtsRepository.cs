@@ -52,6 +52,7 @@ namespace NzbDrone.Core.Books
         public string SeriesName { get; set; }
         public string SeriesPosition { get; set; }
         public double MatchScore { get; set; }
+        internal bool HasAllTerms { get; set; }
     }
 
     /// <summary>
@@ -495,6 +496,12 @@ namespace NzbDrone.Core.Books
                 : RecallBooksSqlite(authorId, terms, mediaType, trace, fetchLimit, monitoredOnly, candidateAuthorIds);
             var cut = limit > 0 && results.Count > limit;
             if (cut) results.RemoveRange(limit, results.Count - limit);
+
+            // Exact titles only decide who survives the cutoff; callers still get score order.
+            results = results.OrderByDescending(match => match.HasAllTerms)
+                .ThenByDescending(match => match.MatchScore)
+                .ThenBy(match => match.BookId)
+                .ToList();
             EmitBookRecallTrace(trace, results, stopwatch.ElapsedMilliseconds);
             _logger.Debug("Edition FTS recall {0}: author {1}, media {2}, terms {3}, books {4}, elapsed {5} ms, cut={6}",
                 _dbType, authorId, mediaType, terms.Count, results.Count, stopwatch.ElapsedMilliseconds, cut);
@@ -541,6 +548,24 @@ namespace NzbDrone.Core.Books
             return results;
         }
 
+        // Whole titles the supplied words could spell. ts_rank adds title and series
+        // hits without weighing title length, so a short exact title otherwise loses
+        // the cutoff to longer titles that repeat the word in their series.
+        private static string[] BuildTitleSpans(IEnumerable<string> terms)
+        {
+            const int maxWords = 12;
+            var words = terms
+                .SelectMany(term => UnicodeComparisonNormalizer.WordSpans(term).Select(match => match.Value))
+                .ToList();
+
+            return Enumerable.Range(0, words.Count)
+                .SelectMany(start => Enumerable.Range(1, Math.Min(maxWords, words.Count - start))
+                    .Select(length => StringSuperNormalizer.ComputeMatchingTitle(string.Join(" ", words.GetRange(start, length)))))
+                .Where(span => !string.IsNullOrWhiteSpace(span))
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+        }
+
         private List<BookFtsMatch> RecallBooksSqlite(
             int? authorId,
             IReadOnlyList<string> terms,
@@ -571,6 +596,7 @@ namespace NzbDrone.Core.Books
                 : new DynamicParameters(monitoredBooks.Parameters);
             parameters.Add("ftsQuery", query);
             parameters.Add("allTermsQuery", string.Join(" AND ", terms.Select(term => $"{{{columns}}}:{TokenToFtsQueryTerm(term)}")));
+            parameters.Add("titleSpans", JsonSerializer.Serialize(BuildTitleSpans(terms)));
             parameters.Add("mediaType", (int)mediaType);
             parameters.Add("limit", limit);
             // Keep MATCH as the FTS access path. A rowid IN constraint otherwise probes FTS once per wanted edition.
@@ -644,7 +670,8 @@ namespace NzbDrone.Core.Books
                     b.Title AS BookTitle,
                     b.SeriesName AS SeriesName,
                     b.SeriesPosition AS SeriesPosition,
-                    MAX(0 - fts_matches.bm25_score) AS MatchScore
+                    MAX(0 - fts_matches.bm25_score) AS MatchScore,
+                    MAX(fts_matches.rowid IN (SELECT rowid FROM edition_fts WHERE edition_fts MATCH @allTermsQuery {ownerEditionFilter})) AS HasAllTerms
                 FROM fts_matches
                 INNER JOIN Editions e ON e.Id = fts_matches.rowid
                 INNER JOIN Books b ON b.Id = e.BookId
@@ -654,7 +681,8 @@ namespace NzbDrone.Core.Books
                   {(authorId.HasValue ? "AND b.AuthorId = @authorId" : string.Empty)}
                   {(candidateAuthorIds != null ? "AND b.AuthorId IN (SELECT value FROM json_each(@candidateAuthorIds))" : string.Empty)}
                 GROUP BY b.Id, b.AuthorId, a.Name, b.Title, b.SeriesName, b.SeriesPosition
-                ORDER BY MAX(fts_matches.rowid IN (SELECT rowid FROM edition_fts WHERE edition_fts MATCH @allTermsQuery {ownerEditionFilter})) DESC,
+                ORDER BY HasAllTerms DESC,
+                         MAX(e.MatchingTitle IN (SELECT value FROM json_each(@titleSpans))) DESC,
                          MIN(fts_matches.bm25_score), b.Id
                 {(limit > 0 ? "LIMIT @limit" : string.Empty)}";
             var results = connection.Query<BookFtsMatch>(sql, parameters).ToList();
@@ -693,6 +721,7 @@ namespace NzbDrone.Core.Books
                 : new DynamicParameters(monitoredBooks.Parameters);
             parameters.Add("tsQuery", query);
             parameters.Add("allTermsQuery", BuildPostgresTsQuery(terms, requireAllTerms: true));
+            parameters.Add("titleSpans", BuildTitleSpans(terms));
             parameters.Add("mediaType", (int)mediaType);
             parameters.Add("limit", limit);
             var scopedBooks = candidateAuthorIds == null
@@ -781,7 +810,12 @@ namespace NzbDrone.Core.Books
                         ts_rank(to_tsvector('simple', COALESCE(b.""SearchSeriesName"", '')), to_tsquery('simple', @tsQuery)) +
                         ts_rank(to_tsvector('simple', COALESCE(a.""SearchName"", '') || ' ' || COALESCE(a.""CleanName"", '') || ' ' || COALESCE(a.""TitleSlug"", '')), to_tsquery('simple', @tsQuery))
                         {(titleAliasScoreExpressions.Count == 0 ? string.Empty : ", " + string.Join(", ", titleAliasScoreExpressions))}
-                    )) AS MatchScore
+                    )) AS MatchScore,
+                    BOOL_OR((
+                        to_tsvector('simple', COALESCE(e.""MatchingTitle"", '')) ||
+                        to_tsvector('simple', COALESCE(b.""SearchSeriesName"", '')) ||
+                        to_tsvector('simple', COALESCE(a.""SearchName"", '') || ' ' || COALESCE(a.""CleanName"", '') || ' ' || COALESCE(a.""TitleSlug"", ''))
+                    ) @@ to_tsquery('simple', @allTermsQuery)) AS HasAllTerms
                 FROM ""Editions"" e
                 INNER JOIN ""Books"" b ON b.""Id"" = e.""BookId""
                 INNER JOIN ""Authors"" a ON a.""Id"" = b.""AuthorId""
@@ -792,11 +826,9 @@ namespace NzbDrone.Core.Books
                   {(authorId.HasValue ? "AND b.\"AuthorId\" = @authorId" : string.Empty)}
                   {(candidateAuthorIds != null ? "AND b.\"AuthorId\" = ANY(@candidateAuthorIds)" : string.Empty)}
                 GROUP BY b.""Id"", b.""AuthorId"", a.""Name"", b.""Title"", b.""SeriesName"", b.""SeriesPosition""
-                ORDER BY BOOL_OR((
-                    to_tsvector('simple', COALESCE(e.""MatchingTitle"", '')) ||
-                    to_tsvector('simple', COALESCE(b.""SearchSeriesName"", '')) ||
-                    to_tsvector('simple', COALESCE(a.""SearchName"", '') || ' ' || COALESCE(a.""CleanName"", '') || ' ' || COALESCE(a.""TitleSlug"", ''))
-                ) @@ to_tsquery('simple', @allTermsQuery)) DESC, MatchScore DESC, b.""Id""
+                ORDER BY HasAllTerms DESC,
+                    BOOL_OR(COALESCE(e.""MatchingTitle"", '') = ANY(@titleSpans)) DESC,
+                    MatchScore DESC, b.""Id""
                 {(limit > 0 ? "LIMIT @limit" : string.Empty)}";
             var results = connection.Query<BookFtsMatch>(sql, parameters).ToList();
             return results;
