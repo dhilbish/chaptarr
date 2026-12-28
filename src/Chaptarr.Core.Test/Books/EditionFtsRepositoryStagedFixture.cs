@@ -171,6 +171,35 @@ namespace Chaptarr.Core.Test.Books
             });
         }
 
+        [TestCase(DatabaseType.SQLite)]
+        [TestCase(DatabaseType.PostgreSQL)]
+        public void a_book_titled_exactly_like_the_evidence_should_survive_the_recall_cutoff(DatabaseType databaseType)
+        {
+            WithSeededFtsRepository(databaseType, (repository, connection) =>
+            {
+                // Title and series both carry the word, so each of these outranks the plain title.
+                foreach (var id in Enumerable.Range(100, 25))
+                {
+                    connection.Execute("INSERT INTO \"Books\" (\"Id\", \"AuthorId\", \"Title\", \"SearchSeriesName\", \"MediaType\") VALUES (@id, 1, 'Beacon Lost', 'beacon', @mediaType); " +
+                        "INSERT INTO \"Editions\" (\"Id\", \"BookId\", \"Title\", \"MatchingTitle\", \"NarratorNames\", \"Images\") VALUES (@id, @id, 'Beacon Lost', 'beacon lost', '[]', '[]');",
+                        new { id, mediaType = (int)BookMediaType.Audiobook });
+                }
+
+                connection.Execute("INSERT INTO \"Books\" (\"Id\", \"AuthorId\", \"Title\", \"MediaType\") VALUES (200, 1, 'Beacon', @mediaType); " +
+                    "INSERT INTO \"Editions\" (\"Id\", \"BookId\", \"Title\", \"MatchingTitle\", \"NarratorNames\", \"Images\") VALUES (200, 200, 'Beacon', 'beacon', '[]', '[]');",
+                    new { mediaType = (int)BookMediaType.Audiobook });
+                RefreshProjections(connection);
+                if (databaseType == DatabaseType.SQLite)
+                {
+                    repository.RebuildIndex();
+                }
+
+                var recalled = repository.RecallBooks(1, new[] { "beacon" }, BookMediaType.Audiobook);
+
+                Assert.That(recalled.Select(book => book.BookId), Does.Contain(200));
+            });
+        }
+
         [OneTimeSetUp]
         public void SetUpFixture()
         {
